@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/parthi-jaganathan/golang-assignment/handlers/password"
-	"github.com/parthi-jaganathan/golang-assignment/handlers/stats"
-	"github.com/parthi-jaganathan/golang-assignment/passwordutil"
+	"github.com/parthii-dev/golang-assignment/handlers/password"
+	"github.com/parthii-dev/golang-assignment/handlers/stats"
+	"github.com/parthii-dev/golang-assignment/passwordutil"
 )
 
 // maxBodyBytes caps the size of a POST /hash request body.

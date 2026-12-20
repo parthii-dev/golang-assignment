@@ -10,10 +10,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/parthi-jaganathan/golang-assignment/handlers"
-	"github.com/parthi-jaganathan/golang-assignment/handlers/password"
-	"github.com/parthi-jaganathan/golang-assignment/handlers/shutdown"
-	"github.com/parthi-jaganathan/golang-assignment/handlers/stats"
+	"github.com/parthii-dev/golang-assignment/handlers"
+	"github.com/parthii-dev/golang-assignment/handlers/password"
+	"github.com/parthii-dev/golang-assignment/handlers/shutdown"
+	"github.com/parthii-dev/golang-assignment/handlers/stats"
 )
 
 const (

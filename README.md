@@ -143,7 +143,7 @@ For the list of recent changes and the reasons behind them, see [CHANGES.md](CHA
 Requires Go 1.22 or newer.
 
 ```
-git clone https://github.com/parthi-jaganathan/golang-assignment.git
+git clone https://github.com/parthii-dev/golang-assignment.git
 cd golang-assignment
 go run .
 ```

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/parthi-jaganathan/golang-assignment/handlers/password"
-	"github.com/parthi-jaganathan/golang-assignment/handlers/stats"
+	"github.com/parthii-dev/golang-assignment/handlers/password"
+	"github.com/parthii-dev/golang-assignment/handlers/stats"
 )
 
 const angryMonkeyHash = "ZEHhWB65gUlzdVwtDQArEyx+KVLzp/aTaRaPlBzYRIFj6vjFdqEb0Q5B8zVKCZ0vKbZPZklJz0Fd7su2A+gf7Q=="
