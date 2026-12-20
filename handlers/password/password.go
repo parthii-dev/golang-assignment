@@ -1,75 +1,61 @@
-package passwordHandler
+// Package password stores password hashes in memory under sequential IDs.
+package password
 
 import (
 	"errors"
-	"log"
-	"strconv"
 	"sync"
+	"time"
 )
 
-// struct that holds the hash value
-type hashData struct {
-	hash string
+var (
+	// ErrNotFound is returned when no hash exists for the given ID.
+	ErrNotFound = errors.New("hash not found")
+	// ErrNotReady is returned when the hash exists but its availability delay has not elapsed.
+	ErrNotReady = errors.New("hash not ready yet")
+)
+
+type entry struct {
+	hash    string
+	readyAt time.Time
 }
 
-// sequenceIDSync to be able to handle concurrency using sync.RWMutex
-var sequenceIDSync = struct {
-	sync.RWMutex
-	dataMap map[int]*hashData
-}{dataMap: make(map[int]*hashData)}
-
-// passHashSync to be able to handle concurrency using sync.RWMutex
-var passHashSync = struct {
-	sync.RWMutex
-	dataMap map[string]*hashData
-}{dataMap: make(map[string]*hashData)}
-
-// GenerateSequenceID return a sequence id for the given request which can be used later on to retrieve the password hash
-// This method maintains 2 maps; one with key as the sequence ID and another with key as the hash password
-// Both the map holds the reference to the value avoiding duplicate data to be stored in the password hash map
-func GenerateSequenceID(password string) int {
-
-	passHashSync.Lock()
-	sequenceIDSync.Lock()
-
-	var newAddr *hashData
-	existingAddr, ok := passHashSync.dataMap[password]
-
-	// check if the password hash map contains the password, if no, then create a new reference and call it newAddr
-	if !ok {
-		newAddr = &hashData{hash: password}
-		passHashSync.dataMap[password] = newAddr
-	} else {
-		newAddr = existingAddr
-	}
-
-	// increment the sequence number based on the map length
-	sequenceID := len(sequenceIDSync.dataMap) + 1
-	sequenceIDSync.dataMap[sequenceID] = newAddr
-
-	passHashSync.Unlock()
-	sequenceIDSync.Unlock()
-
-	log.Printf("sequenceId %v; passHash %v", sequenceID, password)
-	return sequenceID
+// Store is a concurrency-safe, in-memory store of password hashes.
+// IDs start at 1 and increase by one for every hash added.
+type Store struct {
+	mu      sync.RWMutex
+	entries []entry
+	delay   time.Duration
+	now     func() time.Time
 }
 
-// GetPasswordHashBySequenceID returns the password hash string using the sequece Id
-func GetPasswordHashBySequenceID(sequenceID int) (string, error) {
-
-	if sequenceID == 0 { // sanity check, sequence ID start at 1
-		return "", errors.New("Invalid sequenceID " + strconv.Itoa(sequenceID))
+// NewStore returns a Store whose hashes become retrievable delay after they are added.
+// now is the clock used; pass nil to use time.Now.
+func NewStore(delay time.Duration, now func() time.Time) *Store {
+	if now == nil {
+		now = time.Now
 	}
+	return &Store{delay: delay, now: now}
+}
 
-	sequenceIDSync.RLock()
-	val, ok := sequenceIDSync.dataMap[sequenceID]
-	sequenceIDSync.RUnlock()
+// Add stores hash and returns its ID.
+func (s *Store) Add(hash string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = append(s.entries, entry{hash: hash, readyAt: s.now().Add(s.delay)})
+	return len(s.entries)
+}
 
-	if !ok {
-		return "", errors.New("Invalid sequenceID " + strconv.Itoa(sequenceID))
+// Get returns the hash stored under id. It returns ErrNotFound for an unknown id
+// and ErrNotReady if the hash's availability delay has not yet elapsed.
+func (s *Store) Get(id int) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if id < 1 || id > len(s.entries) {
+		return "", ErrNotFound
 	}
-
-	data := &val.hash
-	resp := *data
-	return resp, nil
+	e := s.entries[id-1]
+	if s.now().Before(e.readyAt) {
+		return "", ErrNotReady
+	}
+	return e.hash, nil
 }

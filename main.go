@@ -1,52 +1,62 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
-	"github.com/parthi-jaganathan/golang-assignment/handlers"
-	"github.com/parthi-jaganathan/golang-assignment/handlers/shutdown"
+	"github.com/parthii-dev/golang-assignment/handlers"
+	"github.com/parthii-dev/golang-assignment/handlers/password"
+	"github.com/parthii-dev/golang-assignment/handlers/shutdown"
+	"github.com/parthii-dev/golang-assignment/handlers/stats"
 )
 
 const (
-	address              = ":8081"
-	rootPath             = "/"
-	hashSequenceIDPath   = "/hash"
-	hashPasswordByIDPath = "/hash/"
-	gracefulShutdownPath = "/shutdown"
-	statsPath            = "/stats"
+	address         = ":8081"
+	hashDelay       = 5 * time.Second  // how long after POST /hash the hash becomes retrievable
+	shutdownTimeout = 30 * time.Second // how long to wait for in-flight requests on shutdown
 )
 
-// servePath invokes servermux handle
-func servePath(pattern string, mux *http.ServeMux, handler http.Handler) {
-	log.Printf("Server listening to path %s", pattern)
-	mux.Handle(pattern, handler)
-}
-
-// main starts the server listening to different URL patterns and handles them
 func main() {
-	mux := http.NewServeMux()
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	trigger := shutdown.NewTrigger()
+	app := handlers.New(password.NewStore(hashDelay, nil), &stats.Recorder{}, trigger.Request)
+
 	server := &http.Server{
-		Addr:    address,
-		Handler: mux,
+		Addr:              address,
+		Handler:           app.Routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
-	shutdownServer := make(chan bool) // buffered channel
-
-	servePath(rootPath, mux, httphandler.RootHandler())
-	servePath(hashSequenceIDPath, mux, httphandler.GenerateRequestSequenceID())                         // Generate Request SequenceId
-	servePath(hashPasswordByIDPath, mux, httphandler.GetPasswordHashBySequenceID(hashPasswordByIDPath)) // Get the Password Hash By request SequenceID
-	servePath(gracefulShutdownPath, mux, httphandler.ShutdownGracefully(shutdownServer))                // Graceful shutdown handler
-	servePath(statsPath, mux, httphandler.GetStats())                                                   // Stats path
-
+	serveErr := make(chan error, 1)
 	go func() {
-		err := server.ListenAndServe()
-		if err != nil {
-			log.Println("something went wrong when starting server")
-			shutdownServer <- true
+		log.Printf("server listening on %s", address)
+		if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
 		}
 	}()
 
-	// this will block until the channel receives shutdown server request
-	shutdownHandler.GracefulShutdown(server, shutdownServer)
+	select {
+	case err := <-serveErr:
+		log.Fatalf("server failed: %v", err)
+	case <-sigCtx.Done():
+		log.Println("received signal, shutting down")
+	case <-trigger.Done():
+		log.Println("shutdown requested, shutting down")
+	}
+
+	if err := shutdown.Graceful(server, shutdownTimeout); err != nil {
+		log.Fatalf("graceful shutdown failed: %v", err)
+	}
+	log.Println("server stopped")
 }
