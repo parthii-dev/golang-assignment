@@ -1,196 +1,133 @@
-package httphandler
+// Package handlers implements the HTTP API of the password hashing server.
+package handlers
 
 import (
 	"encoding/json"
-	"io/ioutil"
+	"errors"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/parthi-jaganathan/golang-assignment/handlers/password"
 	"github.com/parthi-jaganathan/golang-assignment/handlers/stats"
-	"github.com/parthi-jaganathan/golang-assignment/utils"
+	"github.com/parthi-jaganathan/golang-assignment/passwordutil"
 )
 
-type errorResponse struct {
-	statusCode   int
-	errorMessage string
+// maxBodyBytes caps the size of a POST /hash request body.
+const maxBodyBytes = 1 << 20 // 1 MiB
+
+// Server holds the dependencies of the HTTP handlers.
+type Server struct {
+	hashes   *password.Store
+	stats    *stats.Recorder
+	shutdown func()
 }
 
-const (
-	passwordPrefix           = "password="
-	invalidRequestPayloadMsg = "Invalid request payload"
-	errorParsingPayloadMsg   = "Error when reading the request body"
-	contentTypeHeader        = "Content-Type"
-	applicationJSON          = "application/json"
-)
+// New returns a Server. requestShutdown is called when a client asks the
+// server to shut down; it must not block.
+func New(hashes *password.Store, rec *stats.Recorder, requestShutdown func()) *Server {
+	return &Server{hashes: hashes, stats: rec, shutdown: requestShutdown}
+}
 
-// setErrorResponse return http.Error based on the errorResponse input
-func setErrorResponse(w http.ResponseWriter, err errorResponse) {
-	const defaultStatusCode = http.StatusInternalServerError
-	if err.statusCode == 0 {
-		err.statusCode = http.StatusInternalServerError
+// Routes returns the HTTP handler for the API. Unknown paths get 404 and
+// wrong methods get 405 from http.ServeMux.
+func (s *Server) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("POST /hash", s.tracked(http.HandlerFunc(s.createHash)))
+	mux.Handle("GET /hash/{id}", s.tracked(http.HandlerFunc(s.getHash)))
+	mux.HandleFunc("GET /stats", s.getStats)
+	mux.HandleFunc("POST /shutdown", s.requestShutdown)
+	return mux
+}
+
+// createHash hashes the form field "password" and returns the ID under which
+// the hash can later be retrieved. The Location header points at that resource.
+func (s *Server) createHash(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if err := r.ParseForm(); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "Invalid request payload", http.StatusBadRequest)
+		return
 	}
-	if err.errorMessage == "" {
-		err.errorMessage = "Unknown"
+
+	hash, err := passwordutil.GeneratePasswordHash(r.PostForm.Get("password"))
+	if err != nil {
+		http.Error(w, "Invalid request payload: "+err.Error(), http.StatusBadRequest)
+		return
 	}
-	http.Error(w, err.errorMessage, err.statusCode)
+
+	id := strconv.Itoa(s.hashes.Add(hash))
+	w.Header().Set("Location", "/hash/"+id)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	io.WriteString(w, id)
 }
 
-// setResponseCodeAndMsg writes the given message and status code to the response
-func setResponseCodeAndCustomMsg(w http.ResponseWriter, statusCode int, message string) {
-	w.WriteHeader(statusCode)
-	w.Write([]byte(message))
-}
-
-// setResponseCodeAndMsg writes the default status message and given status code to the response
-func setResponseCodeAndDefaultMsg(w http.ResponseWriter, statusCode int) {
-	setResponseCodeAndCustomMsg(w, statusCode, http.StatusText(statusCode))
-}
-
-// RootHandler return 404 for any request to root of the application or to the paths that are not configured to handle
-func RootHandler() http.Handler {
-	fn := func(w http.ResponseWriter, r *http.Request) {
-		setResponseCodeAndDefaultMsg(w, http.StatusNotFound)
+// getHash returns the hash stored under the {id} path value. It responds 404
+// if the ID is unknown or the hash is not available yet.
+func (s *Server) getHash(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
 	}
-	return http.HandlerFunc(fn)
+	hash, err := s.hashes.Get(id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	io.WriteString(w, hash)
 }
 
-// GetPasswordHashBySequenceID returns the password hash based on the request sequence ID
-func GetPasswordHashBySequenceID(path string) http.Handler {
-	fn := func(w http.ResponseWriter, r *http.Request) {
-
-		// ensure the method is GET
-		if r.Method != http.MethodGet {
-			setResponseCodeAndDefaultMsg(w, http.StatusMethodNotAllowed)
-			return
-		}
-
-		defer statsHandler.TrackHashPasswordAPIMetrics(time.Now()) // tracks the total requests and response time of the API
-		idStr := strings.TrimPrefix(r.URL.Path, path)
-		id, err := strconv.Atoi(idStr)
-		if err != nil { // if not an integer, return 404
-			setResponseCodeAndDefaultMsg(w, http.StatusNotFound)
-			return
-		}
-
-		passHash, err := passwordHandler.GetPasswordHashBySequenceID(id)
-		if err != nil {
-			setResponseCodeAndDefaultMsg(w, http.StatusNotFound)
-			return
-		}
-
-		// OK, return the hashed password
-		time.Sleep(5 * time.Second) // sleeping for 5 seconds
-		setResponseCodeAndCustomMsg(w, http.StatusOK, passHash)
+// getStats returns request statistics for the /hash endpoints as JSON.
+func (s *Server) getStats(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(s.stats.Snapshot()); err != nil {
+		log.Printf("stats: encoding response: %v", err)
 	}
-	return http.HandlerFunc(fn)
 }
 
-// GenerateRequestSequenceID returns a sequence ID that can be later used to retrieve the password hash
-func GenerateRequestSequenceID() http.Handler {
-	fn := func(w http.ResponseWriter, r *http.Request) {
-
-		var err errorResponse
-		defer func() {
-			// recover from any panic and handle them returning appropriate http status code and message
-			if r := recover(); r != nil {
-				switch t := r.(type) {
-				case string:
-					err = errorResponse{errorMessage: t}
-				case error:
-					err = errorResponse{errorMessage: t.Error()}
-				case errorResponse:
-					err = t
-				default:
-					err = errorResponse{}
-				}
-				setErrorResponse(w, err)
-			}
-		}()
-
-		// ensure the request method is POST
-		if r.Method != http.MethodPost {
-			log.Printf("Requested method %s is not allowed", r.Method)
-			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
-			return
-		}
-
-		defer statsHandler.TrackHashPasswordAPIMetrics(time.Now()) // tracks the total requests and response time of the API
-
-		reqBody, readErr := ioutil.ReadAll(r.Body)
-		if readErr != nil {
-			setResponseCodeAndCustomMsg(w, http.StatusInternalServerError, readErr.Error())
-			return
-		}
-
-		payload := string(reqBody) // validate if the request body has required format
-		if strings.Index(payload, passwordPrefix) != 0 {
-			setResponseCodeAndCustomMsg(w, http.StatusBadRequest, invalidRequestPayloadMsg)
-			return
-		}
-
-		password := strings.TrimPrefix(payload, passwordPrefix) // split everything after prefix as one string
-		if len(password) < 1 {
-			setResponseCodeAndCustomMsg(w, http.StatusBadRequest, invalidRequestPayloadMsg)
-			return
-		}
-
-		passHash, hashErr := passwordutil.GeneratePasswordHash(password) // generate the hash
-		if hashErr != nil {
-			setResponseCodeAndCustomMsg(w, http.StatusInternalServerError, hashErr.Error())
-			return
-		}
-
-		sequenceID := strconv.Itoa(passwordHandler.GenerateSequenceID(passHash)) // generate sequenceID if everything went ok
-		log.Printf("sending request sequenceID %v \n", sequenceID)
-		setResponseCodeAndCustomMsg(w, http.StatusOK, sequenceID)
-		w.Header().Set("location", r.RequestURI+"/"+sequenceID)
-
-	}
-	return http.HandlerFunc(fn)
+// requestShutdown asks the server to shut down gracefully and returns 202 immediately.
+func (s *Server) requestShutdown(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusAccepted)
+	io.WriteString(w, http.StatusText(http.StatusAccepted))
+	s.shutdown()
 }
 
-// ShutdownGracefully accepts the request to graefully shutdown the server; Returns 202 immediately
-func ShutdownGracefully(done chan bool) http.Handler {
-	fn := func(w http.ResponseWriter, r *http.Request) {
-
-		// ensure the method is GET
-		if r.Method != http.MethodGet {
-			setResponseCodeAndDefaultMsg(w, http.StatusMethodNotAllowed)
-			return
+// tracked records the duration of every successful (2xx) request handled by next.
+func (s *Server) tracked(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(sw, r)
+		if sw.status >= 200 && sw.status < 300 {
+			s.stats.Record(time.Since(start))
 		}
-
-		setResponseCodeAndDefaultMsg(w, http.StatusAccepted)
-		done <- true
-	}
-	return http.HandlerFunc(fn)
+	})
 }
 
-// GetStats returns the statistics of the /hash and /hash/{id} endpoint capturing total requests and average response times
-func GetStats() http.Handler {
-	fn := func(w http.ResponseWriter, r *http.Request) {
+// statusWriter captures the status code written by a handler.
+type statusWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
 
-		// ensure the method is GET
-		if r.Method != http.MethodGet {
-			setResponseCodeAndDefaultMsg(w, http.StatusMethodNotAllowed)
-			return
-		}
-
-		resp := statsHandler.GetStats()
-		rs, err := json.Marshal(resp)
-
-		if err != nil {
-			log.Println("Stats handler error when parsing response data as json", err.Error())
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		log.Println("Stats data ", string(rs))
-
-		w.Header().Set(contentTypeHeader, applicationJSON)
-		w.Write(rs)
+func (w *statusWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
 	}
-	return http.HandlerFunc(fn)
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	w.wroteHeader = true
+	return w.ResponseWriter.Write(b)
 }
